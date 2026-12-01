@@ -12,12 +12,12 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func, desc, update
+from sqlalchemy import select, func, desc, update, delete, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from db_migrations import ensure_push_tables
-from models import User, ContactExchange, Report, AuditLog, DeviceToken, PushCampaign, HomeBanner
+from models import User, ContactExchange, Report, AuditLog, DeviceToken, PushCampaign, HomeBanner, OtpVerification
 from schemas import PushSendRequest
 from exchange_service import (
     brasilia_today_str,
@@ -66,6 +66,10 @@ class BulkPauseActionRequest(BaseModel):
 class PremiumUpdateRequest(BaseModel):
     duration: str = Field(default="lifetime")  # 1m, 2m, 6m, 12m, lifetime, custom, remove
     expires_at: Optional[str] = Field(default=None)  # YYYY-MM-DD para data personalizada
+
+
+class AdminResetPasswordRequest(BaseModel):
+    new_password: str = Field(..., min_length=4, max_length=128)
 
 
 class AdsSettingsUpdateRequest(BaseModel):
@@ -280,7 +284,7 @@ def _render_login_html(secret_configured: bool = True) -> str:
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Login Administrativo — StatusZap</title>
+    <title>Login Administrativo — Visualizações no Status</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>body { font-family: 'Inter', sans-serif; }</style>
@@ -289,10 +293,10 @@ def _render_login_html(secret_configured: bool = True) -> str:
     <div class="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-7 shadow-2xl space-y-6">
         <div class="flex items-center gap-3">
             <div class="w-11 h-11 rounded-xl bg-emerald-500 flex items-center justify-center font-bold text-slate-950 text-xl shadow-lg shadow-emerald-500/20">
-                SZ
+                VS
             </div>
             <div>
-                <h1 class="text-lg font-bold text-white">Painel Administrativo — StatusZap</h1>
+                <h1 class="text-lg font-bold text-white">Painel Administrativo — Visualizações no Status</h1>
                 <p class="text-xs text-emerald-400">Acesso restrito com sessão segura e proteção CSRF</p>
             </div>
         </div>
@@ -1119,6 +1123,91 @@ async def toggle_user_active(user_id: int, db: AsyncSession = Depends(get_db)):
     await db.commit()
     return {"message": f"Status do usuário alterado para {'ativo' if user.is_active else 'bloqueado'}."}
 
+
+@router.post("/users/{user_id}/reset-password", dependencies=[Depends(require_admin_write)])
+async def reset_user_password(
+    user_id: int,
+    payload: AdminResetPasswordRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    user = await db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Usuário não encontrado.")
+    cleaned_password = payload.new_password.strip()
+    if len(cleaned_password) < 4:
+        raise HTTPException(status_code=400, detail="A nova senha deve ter pelo menos 4 caracteres.")
+    user.password_hash = hashlib.sha256(cleaned_password.encode()).hexdigest()
+    user.updated_at = datetime.datetime.utcnow()
+    db.add(
+        AuditLog(
+            user_id=user.id,
+            action="ADMIN_PASSWORD_RESET",
+            timestamp=datetime.datetime.utcnow(),
+            details=f"Administrador redefiniu a senha da conta de {user.name} ({user.phone_e164}).",
+        )
+    )
+    await db.commit()
+    return {
+        "success": True,
+        "message": f"Senha de {user.name} ({user.phone_e164}) atualizada com sucesso!",
+    }
+
+
+@router.delete("/users/{user_id}", dependencies=[Depends(require_admin_write)])
+async def delete_admin_user(
+    user_id: int,
+    db: AsyncSession = Depends(get_db),
+):
+    await ensure_push_tables()
+    user = await db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Usuário não encontrado.")
+
+    deleted_name = user.name or "Participante"
+    deleted_phone = user.phone_e164 or ""
+
+    # Limpa registros vinculados com queries parametrizadas para garantir integridade no PostgreSQL e SQLite
+    await db.execute(
+        delete(ContactExchange).where(
+            or_(
+                ContactExchange.user_id == user_id,
+                ContactExchange.contact_user_id == user_id,
+            )
+        )
+    )
+    await db.execute(delete(Report).where(Report.reported_user_id == user_id))
+    await db.execute(
+        update(Report)
+        .where(Report.reporter_user_id == user_id)
+        .values(reporter_user_id=None)
+    )
+    await db.execute(delete(DeviceToken).where(DeviceToken.user_id == user_id))
+    await db.execute(
+        update(PushCampaign)
+        .where(PushCampaign.target_user_id == user_id)
+        .values(target_user_id=None)
+    )
+    if deleted_phone:
+        await db.execute(
+            delete(OtpVerification).where(OtpVerification.phone_e164 == deleted_phone)
+        )
+
+    await db.delete(user)
+    db.add(
+        AuditLog(
+            user_id=user_id,
+            action="ADMIN_USER_DELETED",
+            timestamp=datetime.datetime.utcnow(),
+            details=f"Administrador excluiu permanentemente o usuário #{user_id} ({deleted_name} — {deleted_phone}).",
+        )
+    )
+    await db.commit()
+    return {
+        "success": True,
+        "deleted_user_id": user_id,
+        "message": f"Usuário {deleted_name} ({deleted_phone}) excluído permanentemente com sucesso.",
+    }
+
 # --- Notificações Push (Protegido por Sessão Admin + CSRF) ---
 
 @router.get("/push/summary", dependencies=[Depends(require_admin_read)])
@@ -1322,7 +1411,7 @@ async def admin_dashboard(request: Request):
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="csrf-token" content="__CSRF_TOKEN__">
-    <title>Painel Administrativo — StatusZap</title>
+    <title>Painel Administrativo — Visualizações no Status</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
@@ -1334,20 +1423,26 @@ async def admin_dashboard(request: Request):
     <header class="bg-emerald-950 border-b border-emerald-800/50 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
         <div class="flex items-center gap-3">
             <div class="w-10 h-10 rounded-xl bg-emerald-500 flex items-center justify-center font-bold text-slate-900 text-xl shadow-lg shadow-emerald-500/20">
-                SZ
+                VS
             </div>
             <div>
-                <h1 class="text-xl font-bold tracking-tight text-white">StatusZap — Painel Administrativo</h1>
-                <p class="text-xs text-emerald-400">Controle de Troca Recíproca, Notificações Push & Conformidade LGPD</p>
+                <h1 class="text-xl font-bold tracking-tight text-white">Visualizações no Status — Painel Administrativo</h1>
+                <p class="text-xs text-emerald-400">Controle de Troca Recíproca, Notificações Push, AdMob & Conformidade LGPD / Google Play</p>
             </div>
         </div>
-        <div class="flex flex-wrap items-center gap-3">
+        <div class="flex flex-wrap items-center gap-2.5">
             <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
                 <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
                 Sessão Protegida
             </span>
+            <a href="/privacidade" target="_blank" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-700/60 transition">
+                Política &amp; Termos (Play Store)
+            </a>
+            <a href="/como-funciona" target="_blank" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">
+                Como Funciona
+            </a>
             <a href="/docs" target="_blank" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">
-                API Docs (Swagger)
+                API Docs
             </a>
             <button onclick="logoutAdmin()" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-rose-600/90 hover:bg-rose-500 text-white border border-rose-500/50 transition">
                 Sair
@@ -1417,7 +1512,7 @@ async def admin_dashboard(request: Request):
                         </span>
                     </div>
                     <p class="text-xs text-slate-400 mt-1">
-                        Controle o banner inferior e a frequência de anúncios em tela cheia (intersticial). Usuários <span class="text-amber-300 font-semibold">★ Premium</span> nunca veem anúncios.
+                        Controle o banner inferior e a frequência de anúncios em tela cheia nas trocas de tela (além do gatilho independente a cada 3 toques no WhatsApp, premiado ao salvar todos e nativos na lista). Usuários <span class="text-amber-300 font-semibold">★ Premium</span> nunca veem anúncios.
                     </p>
                 </div>
                 <button id="saveAdsBtn" onclick="saveAdsSettings()" disabled
@@ -1603,7 +1698,7 @@ async def admin_dashboard(request: Request):
                             <span id="titleCounter" class="text-xs text-slate-500">0/120</span>
                         </div>
                         <input id="pushTitleInput" type="text" maxlength="120" oninput="updatePushPreview()"
-                               placeholder="Ex.: Novos contatos disponíveis hoje no StatusZap!"
+                               placeholder="Ex.: Novos contatos disponíveis hoje no Visualizações no Status!"
                                class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500">
                     </div>
 
@@ -1715,7 +1810,7 @@ async def admin_dashboard(request: Request):
                                 </div>
                                 <div class="min-w-0 flex-1">
                                     <div class="flex items-center gap-2">
-                                        <span class="text-[11px] font-semibold text-emerald-400">StatusZap</span>
+                                        <span class="text-[11px] font-semibold text-emerald-400">Visualizações no Status</span>
                                         <span class="text-[10px] text-slate-500">• agora</span>
                                     </div>
                                     <p id="previewTitle" class="text-sm font-bold text-white mt-0.5 break-words">Título da notificação</p>
@@ -1994,6 +2089,71 @@ async def admin_dashboard(request: Request):
                 </button>
                 <button onclick="closePremiumModal()" class="ml-auto px-4 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-200 text-sm font-medium transition">
                     Fechar
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal de Redefinição de Senha do Usuário (Suporte "Esqueceu sua senha?") -->
+    <div id="resetPasswordModal" class="hidden fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="bg-slate-800 border border-sky-500/40 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div class="flex items-start justify-between gap-3">
+                <div>
+                    <h3 class="text-lg font-bold text-sky-300">🔑 Alterar Senha do Usuário</h3>
+                    <p id="resetPwdModalUserInfo" class="text-sm text-slate-300 mt-0.5">--</p>
+                </div>
+                <button onclick="closeResetPasswordModal()" class="text-slate-400 hover:text-white text-lg leading-none px-2 py-1 rounded-lg hover:bg-slate-700">✕</button>
+            </div>
+
+            <div class="space-y-2">
+                <label for="resetPwdInput" class="block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    Nova senha (mínimo 4 caracteres)
+                </label>
+                <input id="resetPwdInput" type="text" minlength="4" maxlength="128"
+                       placeholder="Digite a nova senha para enviar ao usuário"
+                       class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:ring-2 focus:ring-sky-500">
+                <p class="text-[11px] text-slate-400">
+                    A senha será salva com hash criptográfico no servidor e o usuário já poderá fazer login imediatamente.
+                </p>
+            </div>
+
+            <div id="resetPwdModalError" class="hidden rounded-xl border border-rose-500/40 bg-rose-950/60 px-3 py-2 text-xs text-rose-200"></div>
+
+            <div class="flex justify-end gap-2.5 pt-2 border-t border-slate-700/70">
+                <button onclick="closeResetPasswordModal()" class="px-4 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-200 text-sm font-medium transition">
+                    Cancelar
+                </button>
+                <button id="btnConfirmResetPwd" onclick="submitResetUserPassword()" class="px-5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-sm font-bold transition">
+                    Salvar Nova Senha
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal de Confirmação de Exclusão Permanente de Usuário -->
+    <div id="deleteUserModal" class="hidden fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="bg-slate-800 border border-rose-500/50 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div class="flex items-start justify-between gap-3">
+                <div>
+                    <h3 class="text-lg font-bold text-rose-300">🗑️ Excluir Usuário Permanentemente</h3>
+                    <p id="deleteUserModalInfo" class="text-sm text-white font-semibold mt-1">--</p>
+                </div>
+                <button onclick="closeDeleteUserModal()" class="text-slate-400 hover:text-white text-lg leading-none px-2 py-1 rounded-lg hover:bg-slate-700">✕</button>
+            </div>
+
+            <div class="rounded-xl bg-rose-950/50 border border-rose-500/30 p-3.5 text-xs text-rose-200 space-y-1.5">
+                <p class="font-semibold text-rose-100">Atenção: esta ação não pode ser desfeita.</p>
+                <p>Ao confirmar, o cadastro, o histórico de trocas de contatos, denúncias contra a conta e os tokens de notificação deste usuário serão removidos definitivamente do servidor.</p>
+            </div>
+
+            <div id="deleteUserModalError" class="hidden rounded-xl border border-rose-500/40 bg-rose-950/70 px-3 py-2 text-xs text-rose-200"></div>
+
+            <div class="flex justify-end gap-2.5 pt-2 border-t border-slate-700/70">
+                <button onclick="closeDeleteUserModal()" class="px-4 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-200 text-sm font-medium transition">
+                    Cancelar
+                </button>
+                <button id="btnConfirmDeleteUser" onclick="confirmDeleteUser()" class="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-bold transition">
+                    Excluir Permanentemente
                 </button>
             </div>
         </div>
@@ -2687,11 +2847,17 @@ async def admin_dashboard(request: Request):
                             <button onclick="openPremiumModal(${u.id})" class="text-xs px-2.5 py-1 rounded font-semibold ${u.is_premium ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40' : 'bg-amber-600 hover:bg-amber-500 text-slate-950'} transition">
                                 ${u.is_premium ? '★ Alterar / Remover' : '★ Tornar Premium'}
                             </button>
+                            <button onclick="openResetPasswordModal(${u.id})" class="text-xs px-2 py-1 rounded bg-sky-900/60 hover:bg-sky-800 text-sky-200 border border-sky-600/40 transition" title="Alterar senha deste usuário">
+                                🔑 Senha
+                            </button>
                             <button onclick="togglePause(${u.id})" class="text-xs px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 transition">
                                 ${u.is_paused ? 'Reativar' : 'Pausar'}
                             </button>
                             <button onclick="toggleActive(${u.id})" class="text-xs px-2 py-1 rounded ${u.is_active ? 'bg-rose-900/50 hover:bg-rose-900 text-rose-300' : 'bg-emerald-900/50 hover:bg-emerald-900 text-emerald-300'} transition">
                                 ${u.is_active ? 'Bloquear' : 'Desbloquear'}
+                            </button>
+                            <button onclick="openDeleteUserModal(${u.id})" class="text-xs px-2 py-1 rounded bg-rose-700/80 hover:bg-rose-600 text-white border border-rose-500/50 font-semibold transition" title="Excluir permanentemente este usuário">
+                                🗑️ Excluir
                             </button>
                         </td>
                     </tr>
@@ -2802,6 +2968,132 @@ async def admin_dashboard(request: Request):
                 alert('Erro de conexão ao atualizar o plano Premium.');
             } finally {
                 buttons.forEach(b => { b.disabled = false; });
+            }
+        }
+
+        let selectedResetPwdUserId = null;
+
+        function openResetPasswordModal(userId) {
+            const user = (window._lastLoadedUsersMap || {})[userId];
+            if (!user) return;
+            selectedResetPwdUserId = userId;
+            const infoEl = document.getElementById('resetPwdModalUserInfo');
+            const inputEl = document.getElementById('resetPwdInput');
+            const errEl = document.getElementById('resetPwdModalError');
+            if (infoEl) infoEl.textContent = `${user.name || 'Participante'} — ${user.phone_e164 || ''}`;
+            if (inputEl) inputEl.value = '';
+            if (errEl) errEl.classList.add('hidden');
+            const modal = document.getElementById('resetPasswordModal');
+            if (modal) modal.classList.remove('hidden');
+            if (inputEl) setTimeout(() => inputEl.focus(), 50);
+        }
+
+        function closeResetPasswordModal() {
+            selectedResetPwdUserId = null;
+            const modal = document.getElementById('resetPasswordModal');
+            if (modal) modal.classList.add('hidden');
+        }
+
+        async function submitResetUserPassword() {
+            if (!selectedResetPwdUserId) return;
+            const inputEl = document.getElementById('resetPwdInput');
+            const errEl = document.getElementById('resetPwdModalError');
+            const btn = document.getElementById('btnConfirmResetPwd');
+            const newPassword = (inputEl ? inputEl.value : '').trim();
+
+            if (errEl) errEl.classList.add('hidden');
+            if (newPassword.length < 4) {
+                if (errEl) {
+                    errEl.textContent = 'A nova senha precisa ter pelo menos 4 caracteres.';
+                    errEl.classList.remove('hidden');
+                }
+                return;
+            }
+
+            if (btn) { btn.disabled = true; btn.textContent = 'Salvando...'; }
+            try {
+                const res = await adminFetch(`/admin/users/${selectedResetPwdUserId}/reset-password`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ new_password: newPassword })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    if (errEl) {
+                        errEl.textContent = data.detail || 'Não foi possível alterar a senha.';
+                        errEl.classList.remove('hidden');
+                    }
+                    return;
+                }
+                closeResetPasswordModal();
+                showUsersBulkFeedback(true, data.message || 'Senha alterada com sucesso!');
+            } catch (e) {
+                if (errEl) {
+                    errEl.textContent = 'Erro de conexão ao alterar a senha.';
+                    errEl.classList.remove('hidden');
+                }
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = 'Salvar Nova Senha'; }
+            }
+        }
+
+        let selectedDeleteUserId = null;
+
+        function openDeleteUserModal(userId) {
+            const user = (window._lastLoadedUsersMap || {})[userId];
+            if (!user) return;
+            selectedDeleteUserId = userId;
+            const infoEl = document.getElementById('deleteUserModalInfo');
+            const errEl = document.getElementById('deleteUserModalError');
+            if (infoEl) {
+                const planLabel = user.is_premium ? '★ Premium' : 'Grátis';
+                infoEl.textContent = `${user.name || 'Participante'} — ${user.phone_e164 || ''} (${planLabel})`;
+            }
+            if (errEl) {
+                errEl.textContent = '';
+                errEl.classList.add('hidden');
+            }
+            const modal = document.getElementById('deleteUserModal');
+            if (modal) modal.classList.remove('hidden');
+        }
+
+        function closeDeleteUserModal() {
+            selectedDeleteUserId = null;
+            const modal = document.getElementById('deleteUserModal');
+            if (modal) modal.classList.add('hidden');
+        }
+
+        async function confirmDeleteUser() {
+            if (!selectedDeleteUserId) return;
+            const btn = document.getElementById('btnConfirmDeleteUser');
+            const errEl = document.getElementById('deleteUserModalError');
+            if (errEl) errEl.classList.add('hidden');
+            if (btn) { btn.disabled = true; btn.textContent = 'Excluindo...'; }
+            try {
+                const res = await adminFetch(`/admin/users/${selectedDeleteUserId}`, {
+                    method: 'DELETE'
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    if (errEl) {
+                        errEl.textContent = data.detail || 'Não foi possível excluir o usuário.';
+                        errEl.classList.remove('hidden');
+                    }
+                    return;
+                }
+                closeDeleteUserModal();
+                showUsersBulkFeedback(true, data.message || 'Usuário excluído permanentemente!');
+                loadUsers();
+                loadMetrics();
+                loadPushSummary();
+                loadReports();
+            } catch (e) {
+                if (errEl) {
+                    errEl.textContent = 'Erro de conexão ao excluir o usuário.';
+                    errEl.classList.remove('hidden');
+                }
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = 'Excluir Permanentemente'; }
             }
         }
 
